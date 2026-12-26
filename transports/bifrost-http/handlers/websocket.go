@@ -9,12 +9,14 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bytedance/sonic"
 	"github.com/fasthttp/router"
 	"github.com/fasthttp/websocket"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/valyala/fasthttp"
 )
@@ -38,6 +40,8 @@ type WebSocketClient struct {
 	// sessionToken is the dashboard session the upgrade authenticated with; "" when none did.
 	// Ending that session closes this socket, so it cannot outlive the session it was opened under.
 	sessionToken string
+
+	closing atomic.Bool // set when a session end selects this socket; writes not yet holding mu skip it
 
 	// closed is set under mu once the connection's owning handler is done with
 	// it. It cannot be inferred from conn: fasthttp hands the upgrade handler a
@@ -68,13 +72,14 @@ func (c *WebSocketClient) close() {
 func (c *WebSocketClient) end(code int, reason string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.closed || c.conn == nil {
+	if c.closed {
 		return
 	}
-	conn := c.conn
-	now := time.Now()
-	_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(code, reason), now.Add(time.Second))
-	_ = conn.SetReadDeadline(now)
+	if conn := c.conn; conn != nil {
+		now := time.Now()
+		_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(code, reason), now.Add(time.Second))
+		_ = conn.SetReadDeadline(now)
+	}
 	c.closeLocked()
 }
 
@@ -98,6 +103,8 @@ type WebSocketHandler struct {
 	mu             sync.RWMutex
 	stopChan       chan struct{} // Channel to signal heartbeat goroutine to stop
 	done           chan struct{} // Channel to signal when heartbeat goroutine has stopped
+
+	sessions atomic.Pointer[configstore.ConfigStore] // where an upgrade re-reads its session after registering; nil skips the read
 }
 
 // NewWebSocketHandler creates a new WebSocket handler instance. ctx is required; allowedOrigins may
@@ -113,6 +120,31 @@ func NewWebSocketHandler(ctx context.Context, allowedOrigins []string) (*WebSock
 		stopChan:       make(chan struct{}),
 		done:           make(chan struct{}),
 	}, nil
+}
+
+// CheckSessionsWith sets the store an upgrade re-reads its dashboard session from once the
+// socket is registered. A nil store turns the read off.
+func (h *WebSocketHandler) CheckSessionsWith(store configstore.ConfigStore) {
+	if store == nil {
+		h.sessions.Store(nil)
+		return
+	}
+	h.sessions.Store(&store)
+}
+
+// sessionStillActive reports whether the dashboard session a socket was opened under still
+// exists and has not expired. A socket with no session token, or a handler with no session store,
+// needs no read. A failed read counts as ended: the dashboard reconnects with a live session. One
+// store read per upgrade that carries a session token.
+func (h *WebSocketHandler) sessionStillActive(token string) bool {
+	if token == "" {
+		return true
+	}
+	store := h.sessions.Load()
+	if store == nil {
+		return true
+	}
+	return validateSession(nil, *store, token)
 }
 
 // RegisterRoutes registers all WebSocket-related routes
@@ -206,6 +238,16 @@ func (h *WebSocketHandler) connectStream(ctx *fasthttp.RequestCtx) {
 			client.close()
 		}()
 
+		// The session was checked before the upgrade, but a sign-out can delete it and close its
+		// sockets before this socket is in h.clients. Reading it once more now that the socket is
+		// registered closes that gap: either the sign-out's close sees the socket, or this read
+		// sees the session gone.
+		if !h.sessionStillActive(client.sessionToken) {
+			client.closing.Store(true)
+			client.end(websocket.ClosePolicyViolation, "session ended")
+			return
+		}
+
 		// Keep connection alive and handle client messages
 		// This loop continuously reads and discards incoming WebSocket messages to:
 		// 1. Keep the connection alive by processing client pings and control frames
@@ -244,10 +286,15 @@ func (h *WebSocketHandler) writeSafely(client *WebSocketClient, write func(conn 
 		return fmt.Errorf("websocket client is nil")
 	}
 
+	if client.closing.Load() {
+		return errWebSocketClientClosed
+	}
 	client.mu.Lock()
 	defer client.mu.Unlock()
 
-	if client.closed || client.conn == nil {
+	// closing is read again under the lock: a write that passed the check above and then waited
+	// here while the session ended must not write after the sign-out returns.
+	if client.closed || client.conn == nil || client.closing.Load() {
 		return errWebSocketClientClosed
 	}
 	conn := client.conn
@@ -428,20 +475,52 @@ func (h *WebSocketHandler) CloseAllClients() {
 	h.closeClients(func(*WebSocketClient) bool { return true })
 }
 
+// dashboardSocketCloseWait bounds how long ending a session waits for its sockets to close, in
+// total, however many there are. A variable so tests can shorten it.
+var dashboardSocketCloseWait = 2 * time.Second
+
 // closeClients ends the sockets match selects. Each socket's upgrade handler then sees its read
 // fail and deregisters it, as on any disconnect. end() runs outside h.mu: it waits on the client's
 // write lock, and a write holding that lock takes h.mu to deregister itself.
+//
+// The caller is an HTTP handler (sign-out, a password change), so a socket stalled on a slow write
+// must not hold up its response. Every matched socket is marked closing first, so writes not yet
+// holding its lock skip it, then all are ended at once, and the wait for them is bounded by one
+// dashboardSocketCloseWait deadline. A socket still busy at the deadline finishes closing in the
+// background, within its own write deadline. Time is O(len(h.clients)) for the match plus one
+// goroutine per matched socket; the response waits at most dashboardSocketCloseWait.
 func (h *WebSocketHandler) closeClients(match func(*WebSocketClient) bool) {
 	h.mu.RLock()
 	matched := make([]*WebSocketClient, 0, len(h.clients))
 	for _, client := range h.clients {
 		if match(client) {
+			client.closing.Store(true)
 			matched = append(matched, client)
 		}
 	}
 	h.mu.RUnlock()
+	if len(matched) == 0 {
+		return
+	}
+	var wg sync.WaitGroup
+	wg.Add(len(matched))
 	for _, client := range matched {
-		client.end(websocket.ClosePolicyViolation, "session ended")
+		go func() {
+			defer wg.Done()
+			client.end(websocket.ClosePolicyViolation, "session ended")
+		}()
+	}
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	timer := time.NewTimer(dashboardSocketCloseWait)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		logger.Warn("ending a session: %d dashboard sockets still closing after %s; they finish in the background", len(matched), dashboardSocketCloseWait)
 	}
 }
 
