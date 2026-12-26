@@ -348,6 +348,41 @@ func TestPostgresGrantRevocationCatchesConcurrentTokenRefresh(t *testing.T) {
 	require.Zero(t, active, "a token minted by a concurrent refresh must not outlive the revocation")
 }
 
+// TestPostgresSignOutCatchesConcurrentTokenRefresh checks that a sign-out holds the subject lock a
+// refresh takes, so a token minted by a refresh racing the sign-out is revoked with its family.
+func TestPostgresSignOutCatchesConcurrentTokenRefresh(t *testing.T) {
+	store := setupPostgresDeadlockStore(t)
+	ctx := context.Background()
+
+	current := makeRefreshToken("rt-signout-current", "family-signout", "c", "h-signout-current")
+	current.BfSub = "vk-signout"
+	require.NoError(t, store.DB().Create(current).Error)
+
+	revokeDone := make(chan error, 1)
+	var once sync.Once
+	require.NoError(t, store.DB().Callback().Update().After("gorm:update").Register("test:pause_signout_refresh", func(db *gorm.DB) {
+		once.Do(func() {
+			go func() { _, err := store.RevokeOAuth2RefreshTokensByFamilyID(ctx, "family-signout"); revokeDone <- err }()
+			time.Sleep(500 * time.Millisecond)
+		})
+	}))
+	t.Cleanup(func() { _ = store.DB().Callback().Update().Remove("test:pause_signout_refresh") })
+
+	replacement := makeRefreshToken("rt-signout-replacement", "family-signout", "c", "h-signout-replacement")
+	replacement.BfSub = "vk-signout"
+	require.NoError(t, store.RotateOAuth2RefreshToken(ctx, "rt-signout-current", replacement))
+
+	select {
+	case err := <-revokeDone:
+		require.NoError(t, err)
+	case <-time.After(30 * time.Second):
+		t.Fatal("sign-out did not finish after the refresh committed")
+	}
+	active, err := store.OAuth2RefreshTokenFamilyActive(ctx, "family-signout")
+	require.NoError(t, err)
+	require.False(t, active, "a token minted by a concurrent refresh must not outlive the sign-out")
+}
+
 // Nodes creating the same datasheet override target at once all succeed and
 // converge on one row, rather than one losing to the unique target index.
 func TestPostgresDatasheetOverrideConcurrentCreateSameTarget(t *testing.T) {
