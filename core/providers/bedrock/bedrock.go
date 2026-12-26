@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -2927,7 +2928,7 @@ func (provider *BedrockProvider) FileUpload(ctx *schemas.BifrostContext, key sch
 	}
 
 	provider.logger.Debug("uploading file to s3: %s", s3Key)
-	latency, bifrostErr := provider.putS3Object(ctx, key, region, bucketName, s3Key, "application/octet-stream", request.File)
+	latency, bifrostErr := provider.putS3Object(ctx, key, region, bucketName, s3Key, "application/octet-stream", request.File, false)
 	if bifrostErr != nil {
 		return nil, bifrostErr
 	}
@@ -2954,43 +2955,85 @@ func (provider *BedrockProvider) FileUpload(ctx *schemas.BifrostContext, key sch
 // putS3Object writes content to bucket/objectKey with the key's own credentials (static, its
 // assumed role, or the default chain, as every other signed call) through the key's S3 endpoint.
 // The bucket is checked first, before any credential is resolved, since it is part of the URL.
-func (provider *BedrockProvider) putS3Object(ctx *schemas.BifrostContext, key schemas.Key, region, bucket, objectKey, contentType string, content []byte) (time.Duration, *schemas.BifrostError) {
+// sdkUpload marks the inline batch input, which the AWS SDK used to send: it keeps the SDK's
+// endpoint order (s3UploadURL) and retries a temporary failure up to s3UploadAttempts times. The
+// PUT is idempotent, so a retry writes the same object.
+func (provider *BedrockProvider) putS3Object(ctx *schemas.BifrostContext, key schemas.Key, region, bucket, objectKey, contentType string, content []byte, sdkUpload bool) (time.Duration, *schemas.BifrostError) {
 	if bucketErr := validateS3Bucket(bucket); bucketErr != nil {
 		return 0, bucketErr
 	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPut, s3URL(key, region, bucket, escapeS3KeyForURL(objectKey)), bytes.NewReader(content))
-	if err != nil {
-		return 0, providerUtils.NewBifrostOperationError("error creating request", err)
+	reqURL, attempts := s3URL(key, region, bucket, escapeS3KeyForURL(objectKey)), 1
+	if sdkUpload {
+		reqURL, attempts = s3UploadURL(key, region, bucket, escapeS3KeyForURL(objectKey)), s3UploadAttempts
 	}
-	httpReq.Header.Set("Content-Type", contentType)
-	httpReq.ContentLength = int64(len(content))
-	if bifrostErr := signAWSRequest(ctx, httpReq, key.BedrockKeyConfig, region, "s3"); bifrostErr != nil {
-		provider.logger.Error("error signing request: %s", bifrostErr.Error.Message)
-		return 0, bifrostErr
-	}
-	startTime := time.Now()
-	resp, err := providerUtils.DoHTTPRequest(provider.client, httpReq)
-	latency := time.Since(startTime)
-	if err != nil {
-		if errors.Is(err, context.Canceled) {
-			return latency, &schemas.BifrostError{
-				IsBifrostError: false,
-				Error: &schemas.ErrorField{
-					Type:    schemas.Ptr(schemas.RequestCancelled),
-					Message: schemas.ErrRequestCancelled,
-					Error:   err,
-				},
-			}
+	var latency time.Duration
+	for attempt := 1; ; attempt++ {
+		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPut, reqURL, bytes.NewReader(content))
+		if err != nil {
+			return 0, providerUtils.NewBifrostOperationError("error creating request", err)
 		}
-		return latency, providerUtils.NewBifrostOperationError(schemas.ErrProviderDoRequest, err)
+		httpReq.Header.Set("Content-Type", contentType)
+		httpReq.ContentLength = int64(len(content))
+		if bifrostErr := signAWSRequest(ctx, httpReq, key.BedrockKeyConfig, region, "s3"); bifrostErr != nil {
+			provider.logger.Error("error signing request: %s", bifrostErr.Error.Message)
+			return 0, bifrostErr
+		}
+		startTime := time.Now()
+		resp, err := providerUtils.DoHTTPRequest(provider.client, httpReq)
+		latency += time.Since(startTime)
+		if err != nil && errors.Is(err, context.Canceled) {
+			return latency, &schemas.BifrostError{IsBifrostError: false, Error: &schemas.ErrorField{Type: new(schemas.RequestCancelled), Message: schemas.ErrRequestCancelled, Error: err}}
+		}
+		var bifrostErr *schemas.BifrostError
+		temporary := err != nil
+		if err != nil {
+			bifrostErr = providerUtils.NewBifrostOperationError(schemas.ErrProviderDoRequest, err)
+		} else {
+			if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
+				body, _ := io.ReadAll(resp.Body)
+				provider.logger.Error("s3 upload failed: %d", resp.StatusCode)
+				bifrostErr = providerUtils.NewProviderAPIError(fmt.Sprintf("S3 upload failed: %s", string(body)), nil, resp.StatusCode, nil, nil)
+				temporary = resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= http.StatusInternalServerError
+			}
+			resp.Body.Close()
+		}
+		if bifrostErr == nil || !temporary || attempt == attempts {
+			return latency, bifrostErr
+		}
+		select {
+		case <-ctx.Done():
+			return latency, bifrostErr
+		case <-time.After(time.Duration(attempt) * s3UploadRetryDelay):
+		}
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
-		body, _ := io.ReadAll(resp.Body)
-		provider.logger.Error("s3 upload failed: %d", resp.StatusCode)
-		return latency, providerUtils.NewProviderAPIError(fmt.Sprintf("S3 upload failed: %s", string(body)), nil, resp.StatusCode, nil, nil)
+}
+
+// s3UploadAttempts matches the AWS SDK's default attempt count for the inline batch upload.
+const s3UploadAttempts = 3
+
+// s3UploadRetryDelay is the wait before the second attempt; each later attempt waits one more.
+var s3UploadRetryDelay = 100 * time.Millisecond
+
+// s3UploadURL addresses the inline batch input the way the AWS SDK resolved its endpoint: the
+// key's S3 endpoint when it sets one, then AWS_ENDPOINT_URL_S3, then AWS_ENDPOINT_URL (both off
+// when AWS_IGNORE_CONFIGURED_ENDPOINT_URLS is true), then the public host. An environment
+// endpoint keeps its scheme and is addressed path-style when its host is an IP address or the
+// bucket has a dot, as the SDK does, and with the bucket as a host label otherwise.
+func s3UploadURL(key schemas.Key, region, bucket, path string) string {
+	if endpoints := bedrockEndpoints(key.BedrockKeyConfig); (endpoints == nil || schemas.NormalizeEndpointHost(endpoints.S3) == "") && !strings.EqualFold(os.Getenv("AWS_IGNORE_CONFIGURED_ENDPOINT_URLS"), "true") {
+		for _, name := range []string{"AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL"} {
+			base, err := url.Parse(strings.TrimRight(os.Getenv(name), "/"))
+			if err != nil || base.Host == "" {
+				continue
+			}
+			if net.ParseIP(base.Hostname()) != nil || strings.Contains(bucket, ".") {
+				return base.String() + "/" + bucket + "/" + path
+			}
+			base.Host = bucket + "." + base.Host
+			return base.String() + "/" + path
+		}
 	}
-	return latency, nil
+	return s3URL(key, region, bucket, path)
 }
 
 // FileList lists files in the S3 bucket used for Bedrock batch processing from all provided keys.
@@ -3553,7 +3596,7 @@ func (provider *BedrockProvider) BatchCreate(ctx *schemas.BifrostContext, key sc
 			return nil, bucketErr
 		}
 		inputS3URI := fmt.Sprintf("s3://%s/%s", bucket, s3Key)
-		if _, bifrostErr := provider.putS3Object(ctx, key, region, bucket, s3Key, "application/jsonl", jsonlData); bifrostErr != nil {
+		if _, bifrostErr := provider.putS3Object(ctx, key, region, bucket, s3Key, "application/jsonl", jsonlData, true); bifrostErr != nil {
 			return nil, bifrostErr
 		}
 

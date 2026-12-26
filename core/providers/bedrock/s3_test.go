@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/json"
+	"io"
 	"math/big"
 	"net"
 	"net/http"
@@ -2274,4 +2275,126 @@ func BenchmarkBedrockCallerStorageKeys(b *testing.B) {
 			}
 		})
 	}
+}
+
+// scriptedTransport records the method and URL of each request and answers from answer (called
+// with the request and how many requests with the same method came before it), with no network.
+type scriptedTransport struct {
+	mu     sync.Mutex
+	seen   []string
+	counts map[string]int
+	answer func(r *http.Request, n int) (int, string)
+}
+
+// RoundTrip records r and returns the scripted answer.
+func (s *scriptedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	s.mu.Lock()
+	if s.counts == nil {
+		s.counts = map[string]int{}
+	}
+	n := s.counts[r.Method]
+	s.counts[r.Method]++
+	s.seen = append(s.seen, r.Method+" "+r.URL.String())
+	s.mu.Unlock()
+	status, body := s.answer(r, n)
+	return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body)), Header: http.Header{}, Request: r}, nil
+}
+
+// requests returns the recorded "METHOD URL" lines.
+func (s *scriptedTransport) requests() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.seen)
+}
+
+// scriptedProvider returns a Bedrock provider whose every request goes to transport.
+func scriptedProvider(t *testing.T, transport *scriptedTransport) *BedrockProvider {
+	t.Helper()
+	config := &schemas.ProviderConfig{NetworkConfig: schemas.NetworkConfig{DefaultRequestTimeoutInSeconds: 5}}
+	config.CheckAndSetDefaults()
+	provider, err := NewBedrockProvider(config, noopLogger{})
+	require.NoError(t, err)
+	provider.client = &http.Client{Transport: transport}
+	return provider
+}
+
+// The inline batch input used to go through the AWS SDK, which resolves the S3 endpoint from
+// the environment. The key's own S3 endpoint still wins; without one, AWS_ENDPOINT_URL_S3 and
+// then AWS_ENDPOINT_URL are used (an IP host or a dotted bucket path-style, as the SDK does), and
+// AWS_IGNORE_CONFIGURED_ENDPOINT_URLS turns both off.
+func TestBedrockInlineBatchUploadFollowsTheEnvironmentEndpoint(t *testing.T) {
+	for name, tc := range map[string]struct {
+		env      map[string]string
+		endpoint string
+		want     string
+	}{
+		"AWS_ENDPOINT_URL_S3 with an IP host": {env: map[string]string{"AWS_ENDPOINT_URL_S3": "http://127.0.0.1:9", "AWS_ENDPOINT_URL": "https://other.example"}, want: "http://127.0.0.1:9/team-files/"},
+		"AWS_ENDPOINT_URL with a host name":   {env: map[string]string{"AWS_ENDPOINT_URL": "https://s3.internal.example/"}, want: "https://team-files.s3.internal.example/"},
+		"the key's S3 endpoint wins":          {env: map[string]string{"AWS_ENDPOINT_URL_S3": "http://127.0.0.1:9"}, endpoint: "s3.vpce.example", want: "https://team-files.s3.vpce.example/"},
+		"configured endpoints ignored":        {env: map[string]string{"AWS_ENDPOINT_URL_S3": "http://127.0.0.1:9", "AWS_IGNORE_CONFIGURED_ENDPOINT_URLS": "true"}, want: "https://team-files.s3.us-east-1.amazonaws.com/"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, v := range []string{"AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL", "AWS_IGNORE_CONFIGURED_ENDPOINT_URLS"} {
+				t.Setenv(v, tc.env[v])
+			}
+			transport := &scriptedTransport{answer: func(*http.Request, int) (int, string) {
+				return http.StatusForbidden, "<Error><Code>AccessDenied</Code></Error>"
+			}}
+			key := s3KeyWithBatchConfig(t, "k", "AKIASTATIC", "")
+			if tc.endpoint != "" {
+				key.BedrockKeyConfig.Endpoints = &schemas.BedrockEndpoints{S3: schemas.NewSecretVar(tc.endpoint)}
+			}
+			req := storageBatchRequest("", "s3://team-files/out/")
+			req.Requests = []schemas.BatchRequestItem{{CustomID: "r1", Params: map[string]any{"max_tokens": 8}}}
+			_, bifrostErr := scriptedProvider(t, transport).BatchCreate(testBedrockCtx(), key, req)
+			require.NotNil(t, bifrostErr)
+			sent := transport.requests()
+			require.Len(t, sent, 1, "a 403 is not retried")
+			assert.True(t, strings.HasPrefix(sent[0], "PUT "+tc.want), "upload went to %s, want %s...", sent[0], tc.want)
+		})
+	}
+}
+
+// The AWS SDK retried a temporary S3 failure; the inline batch input keeps that: a 503 then a 200
+// uploads the same object twice and creates exactly one job. A failure that is not temporary is
+// not retried, and three temporary failures stop before any job is created.
+func TestBedrockInlineBatchUploadRetriesATemporaryFailure(t *testing.T) {
+	delay := s3UploadRetryDelay
+	s3UploadRetryDelay = time.Millisecond
+	t.Cleanup(func() { s3UploadRetryDelay = delay })
+	t.Setenv("AWS_ENDPOINT_URL_S3", "")
+	t.Setenv("AWS_ENDPOINT_URL", "")
+	run := func(putStatuses ...int) ([]string, *schemas.BifrostError) {
+		transport := &scriptedTransport{answer: func(r *http.Request, n int) (int, string) {
+			if r.Method == http.MethodPut {
+				return putStatuses[min(n, len(putStatuses)-1)], ""
+			}
+			return http.StatusOK, `{"jobArn":"arn:aws:bedrock:us-east-1:123456789012:model-invocation-job/abc"}`
+		}}
+		req := storageBatchRequest("", "s3://team-files/out/")
+		req.Requests = []schemas.BatchRequestItem{{CustomID: "r1", Params: map[string]any{"max_tokens": 8}}}
+		_, bifrostErr := scriptedProvider(t, transport).BatchCreate(testBedrockCtx(), s3KeyWithBatchConfig(t, "k", "AKIASTATIC", ""), req)
+		return transport.requests(), bifrostErr
+	}
+	count := func(sent []string, prefix string) int {
+		n := 0
+		for _, line := range sent {
+			if strings.HasPrefix(line, prefix) {
+				n++
+			}
+		}
+		return n
+	}
+	sent, bifrostErr := run(http.StatusServiceUnavailable, http.StatusOK)
+	require.Nil(t, bifrostErr, "%+v", bifrostErr)
+	assert.Equal(t, 2, count(sent, "PUT "), "%v", sent)
+	assert.Equal(t, 1, count(sent, "POST "), "exactly one job: %v", sent)
+
+	sent, bifrostErr = run(http.StatusForbidden)
+	require.NotNil(t, bifrostErr)
+	assert.Equal(t, []int{1, 0}, []int{count(sent, "PUT "), count(sent, "POST ")}, "%v", sent)
+
+	sent, bifrostErr = run(http.StatusInternalServerError)
+	require.NotNil(t, bifrostErr)
+	assert.Equal(t, []int{s3UploadAttempts, 0}, []int{count(sent, "PUT "), count(sent, "POST ")}, "%v", sent)
 }
