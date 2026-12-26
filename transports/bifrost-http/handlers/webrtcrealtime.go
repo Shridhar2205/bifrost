@@ -332,6 +332,8 @@ func (h *WebRTCRealtimeHandler) runWebRTCRelay(
 		SendBifrostError(ctx, modelErr)
 		return
 	}
+	// The provider key is selected from the keys the virtual key allows for this target.
+	narrowToRecordedSessionKeys(bifrostCtx, providerKey, model)
 
 	authKey, selectedKey, err := h.resolveRealtimeWebRTCKeys(bifrostCtx, providerKey, model, inboundToken, mapping, mapped)
 	if err != nil {
