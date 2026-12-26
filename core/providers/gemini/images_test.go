@@ -588,3 +588,26 @@ func TestToGeminiImageGenerationResponse_URLImageUsesSharedFetcher(t *testing.T)
 	}
 	assert.Zero(t, hits, "a non-public image URL must not be requested")
 }
+
+// An image that already carries inline bytes is converted as it is: the URL next to
+// it is never requested, and the inline bytes reach the Gemini part unchanged.
+func TestToGeminiImageGenerationResponse_InlineImageIsNotFetched(t *testing.T) {
+	var hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits++
+	}))
+	defer srv.Close()
+
+	resp := &schemas.BifrostImageGenerationResponse{
+		Data: []schemas.ImageData{{B64JSON: "aW5saW5l", URL: srv.URL + "/image.png"}},
+	}
+	out, err := ToGeminiImageGenerationResponse(context.Background(), resp)
+	require.NoError(t, err)
+	require.NotNil(t, out)
+	require.Len(t, out.Candidates, 1)
+	require.NotNil(t, out.Candidates[0].Content)
+	require.Len(t, out.Candidates[0].Content.Parts, 1)
+	require.NotNil(t, out.Candidates[0].Content.Parts[0].InlineData)
+	assert.Equal(t, "aW5saW5l", out.Candidates[0].Content.Parts[0].InlineData.Data)
+	assert.Zero(t, hits, "an inline image must not be fetched")
+}
